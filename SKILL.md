@@ -15,6 +15,8 @@ nx context <tenant>                     # projects, open sprints, people of a te
 nx list <tenant> --sprint active --open # items, with who they're assigned to
 nx create plan.json [--dry-run]         # work items
 nx event event.json [--dry-run]         # a calendar event with attendees
+nx events <tenant> [--from D] [--to D] [--search text]   # events with their ids
+nx event-update update.json [--dry-run] # change an event: time, details, attendees, links
 nx case CS0001234                       # a ticket: status, GCI, latest notes
 nx case-update update.json [--dry-run]  # a ticket's GCI, status, notes, annotations
 ```
@@ -22,6 +24,10 @@ nx case-update update.json [--dry-run]  # a ticket's GCI, status, notes, annotat
 Answer in the user's language. **Titles, descriptions and notes follow what the user writes**
 (Spanish is fine). Descriptions, notes and GCI sections are Markdown; a line `[ ] something` is a
 to-do the user can tick in the app.
+
+**Drafted messages** (an email or chat text put in a description, note or event — in any language)
+**never end with a sign-off or the sender's name**: no "Thanks, David", "Best,", "Saludos, Angel".
+Stop at the last line of content.
 
 ## Python (check before the first command)
 
@@ -130,6 +136,36 @@ Never ask for the token in the chat, never print it, never put it in a file, a c
   "Event scheduled: …"; `reminders` in minutes before (e.g. `[15, 60]`).
 - Relative dates ("el jueves a las 3"): work out the exact date first and say it back in the draft.
 
+## Editing events — `nx events` and `nx event-update update.json`
+
+`nx events rutgers --from 2026-12-10 --to 2026-12-11 --search touchpoint` lists events as
+`ev-… [kind] title · when · attendees · → links`. Find the id there first.
+
+```json
+{
+  "event": "ev-13dd35c1604041",
+  "item": 190,
+  "start": "2026-12-11 11:00",
+  "duration": 45,
+  "addAttendees": ["David"],
+  "location": "Zoom"
+}
+```
+
+- `event`: the id, or a unique part of the title; `"on": "YYYY-MM-DD"` keeps only events on that
+  day, `"tenant"` only that tenant's.
+- Only the fields given change: `title`, `kind`, `location`, `description`, `reminders`,
+  `start` / `end` / `duration` / `allDay` / `timeZone` (a new start keeps the length).
+- `attendees` replaces the list; `addAttendees` / `removeAttendees` adjust it.
+- `case` / `item` link the event (their timeline gets "Event scheduled" / "Linked event");
+  `unlinkCase` / `unlinkItem` remove a link ("Unlinked event"). A new time is logged as
+  "Event rescheduled" on the items/tickets already linked.
+- **Repeating events**: links and attendees apply to the series. Anything else needs
+  `"scope": "all"` (whole series) or `"scope": "this"` + `"occurrence": "YYYY-MM-DD"` (that day is
+  detached into its own event, like the web app). "This and following" is only in the web app.
+- Always `--dry-run` first and show the changes; editing is outward-facing (attendees get the update
+  and Google Calendar syncs).
+
 ## Tickets — `nx case` and `nx case-update update.json`
 
 `nx case CS0001234` shows the ticket: status, severity, owner, the three GCI sections and the latest
@@ -165,6 +201,6 @@ notes. Read it before rewriting the GCI, so a section is updated, not overwritte
 
 - The token has the user's roles: in a tenant where they're a viewer everything is read-only (403).
 - Tokens can't manage tokens: that needs a real sign-in in the web app.
-- Editing existing items, events or projects isn't in `nx` yet (use the web app). A 409 means
+- Editing existing items or projects isn't in `nx` yet (use the web app). A 409 means
   someone saved the same thing meanwhile: run the command again.
 - `NEGENTROPIX_URL=http://localhost:8011` points `nx` at a local development API.

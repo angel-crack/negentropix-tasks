@@ -102,6 +102,8 @@ nx context <tenant>
 nx list <tenant> [--sprint active|next|backlog|<name>] [--mine] [--open] [--type story|task|bug|feature]
 nx create <plan.json> [--dry-run]
 nx event <event.json> [--dry-run]
+nx events <tenant> [--from D] [--to D] [--search text]
+nx event-update <update.json> [--dry-run]
 nx case <number> [--tenant T]
 nx case-update <update.json> [--dry-run]
 ```

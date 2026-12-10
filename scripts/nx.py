@@ -15,6 +15,8 @@ NEGENTROPIX_URL overrides https://negentropix.app. The token is never printed.
     nx list <tenant> [--sprint active|next|backlog|<name>] [--mine] [--open] [--type story|task|bug|feature]
     nx create <plan.json|-> [--dry-run]        work items: a story/feature with tasks, or loose tasks
     nx event <event.json|-> [--dry-run]        a calendar event with attendees
+    nx events <tenant> [--from D] [--to D] [--search text]   calendar events (ids to edit)
+    nx event-update <update.json|-> [--dry-run] change an event: time, details, attendees, links
     nx case <number> [--tenant T]              a ticket: status, GCI and latest notes
     nx case-update <update.json|-> [--dry-run] a ticket's GCI, status, notes and annotations
 
@@ -582,6 +584,224 @@ def cmd_event(args) -> None:
     print(json.dumps({**summary, "id": doc["id"], "url": f"{BASE}/#/calendar"}, indent=2, ensure_ascii=False))
 
 
+WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+
+def _event_times(ev: dict) -> tuple[datetime, datetime, object]:
+    """Start and end of a stored event, in its own time zone (or this computer's)."""
+    tz = _zone(ev.get("timeZone")) if ev.get("timeZone") else None
+    start = _parse_when(ev["start"], timezone.utc)
+    end = _parse_when(ev.get("end") or ev["start"], timezone.utc)
+    return (start.astimezone(tz), end.astimezone(tz), tz) if tz else (start.astimezone(), end.astimezone(), None)
+
+
+def _event_when(ev: dict) -> str:
+    start, end, _ = _event_times(ev)
+    r = ev.get("recurrence")
+    if not r:
+        return _when_text(start, end, bool(ev.get("allDay")))
+    days = ",".join(WEEKDAYS[d % 7] for d in r.get("byWeekday") or [])
+    n = int(r.get("interval") or 1)
+    unit = {"daily": "day", "weekly": "week", "monthly": "month", "yearly": "year"}.get(r.get("freq"), r.get("freq") or "week")
+    every = (r.get("freq") or "weekly" if n == 1 else f"every {n} {unit}s") + (f" on {days}" if days else "")
+    hours = "all day" if ev.get("allDay") else start.strftime("%H:%M") + "–" + end.strftime("%H:%M")
+    until = f" until {r['until']}" if r.get("until") else (f", {r['count']} times" if r.get("count") else "")
+    return f"{every}, {hours}, from {start.strftime('%a %b %d')}{until}"
+
+
+def _same_link(a: dict, b: dict) -> bool:
+    return a.get("kind") == b.get("kind") and str(a.get("id")) == str(b.get("id"))
+
+
+def find_event(me: dict, wanted: str, tenant_id: str | None = None, on: str | None = None) -> dict:
+    """An event by its id (ev-…) or a unique part of its title; "on" (YYYY-MM-DD) keeps those on that day."""
+    mine = {t["tenantId"] for t in me["tenants"]}
+    events = [e for e in api("GET", "/data/events") if e.get("tenantId") in mine and (not tenant_id or e.get("tenantId") == tenant_id)]
+    exact = [e for e in events if e["id"] == wanted]
+    if exact:
+        return exact[0]
+    w = fold(wanted)
+    hits = [e for e in events if w in fold(e.get("title"))]
+    if on:
+        def covers(e: dict) -> bool:
+            start, end, _ = _event_times(e)
+            r = e.get("recurrence")
+            if r:  # a series covers the day when it has started, not ended, and that day isn't detached
+                return start.date().isoformat() <= on and (not r.get("until") or r["until"] >= on) and on not in (r.get("exceptions") or [])
+            return start.date().isoformat() <= on <= end.date().isoformat()
+        hits = [e for e in hits if covers(e)]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        raise NxError(f"No event matches '{wanted}'" + (f" on {on}" if on else "") + ". List them with: nx events <tenant> --search …")
+    raise NxError(f"'{wanted}' matches {len(hits)} events; use the id (or add \"on\"): " + "; ".join(f"{e['id']} · {e.get('title')} · {_event_when(e)}" for e in hits[:10]))
+
+
+def cmd_events(args) -> None:
+    me = api("GET", "/me")
+    tenant = resolve_tenant(me, args.tenant)
+    names = {p["id"]: p["name"] for p in team_of(tenant["tenantId"])}
+    rows = []
+    for e in api("GET", "/data/events"):
+        if e.get("tenantId") != tenant["tenantId"]:
+            continue
+        if args.search and fold(args.search) not in fold(e.get("title")):
+            continue
+        start, end, _ = _event_times(e)
+        r = e.get("recurrence")
+        last = (r.get("until") or "9999-12-31") if r else end.date().isoformat()
+        if args.from_ and last < args.from_:
+            continue
+        if args.to and start.date().isoformat() > args.to:
+            continue
+        rows.append((start, e))
+    for _, e in sorted(rows, key=lambda x: x[0]):
+        links = ", ".join(f"{l['kind']} {l['id']}" for l in e.get("links") or [])
+        people = ", ".join(names.get(a, "?") for a in e.get("attendeeIds") or [])
+        print(f"{e['id']}  [{e.get('kind')}] {e.get('title')} · {_event_when(e)}" + (f" · {people}" if people else "") + (f" · → {links}" if links else ""))
+    print(f"\n{len(rows)} event(s)")
+
+
+def cmd_event_update(args) -> None:
+    spec = read_json(args.plan)
+    if not spec.get("event"):
+        raise NxError('Say which event: "event": "ev-…" or part of its title (add "on": "YYYY-MM-DD" if several match)')
+    me = api("GET", "/me")
+    tenant_id = resolve_tenant(me, spec["tenant"])["tenantId"] if spec.get("tenant") else None
+    ev = find_event(me, str(spec["event"]), tenant_id, spec.get("on"))
+    tenant = next(t for t in me["tenants"] if t["tenantId"] == ev["tenantId"])
+    require_write(tenant)
+    team = team_of(tenant["tenantId"])
+    names = {p["id"]: p["name"] for p in team}
+    stamp = now_iso()
+    doc = dict(ev)
+    changed: list[str] = []
+
+    for key in ("title", "location", "description"):
+        if key in spec and str(spec[key]) != str(ev.get(key) or ""):
+            doc[key] = str(spec[key]).strip() if key == "title" else str(spec[key])
+            changed.append(key)
+    if not doc.get("title"):
+        raise NxError("The event needs a title")
+    if "kind" in spec and spec["kind"] != ev.get("kind"):
+        if spec["kind"] not in EVENT_KINDS:
+            raise NxError(f"kind must be one of {sorted(EVENT_KINDS)}")
+        doc["kind"] = spec["kind"]
+        changed.append("kind")
+    if "reminders" in spec:
+        doc["reminders"] = [int(m) for m in spec["reminders"]]
+        changed.append("reminders")
+
+    # Time: a new start keeps the length unless end/duration say otherwise.
+    timing = any(k in spec for k in ("start", "end", "duration", "allDay", "timeZone"))
+    if timing:
+        old_start, old_end, _ = _event_times(ev)
+        tz_name = spec.get("timeZone", ev.get("timeZone"))
+        tz = _zone(tz_name) if tz_name else None
+        all_day = bool(spec.get("allDay", ev.get("allDay")))
+        start = _parse_when(spec["start"], tz) if spec.get("start") else (old_start.astimezone(tz) if tz else old_start)
+        if all_day:
+            start = start.replace(hour=0, minute=0, second=0, microsecond=0)
+            end = _parse_when(spec["end"], tz) if spec.get("end") else start + max(old_end - old_start, timedelta(0))
+            end = end.replace(hour=0, minute=0, second=0, microsecond=0)
+        elif spec.get("end"):
+            end = _parse_when(spec["end"], tz)
+        elif "duration" in spec:
+            end = start + timedelta(minutes=int(spec["duration"]))
+        else:
+            end = start + (old_end - old_start)
+        if end < start or (not all_day and end == start):
+            raise NxError("The end must be after the start")
+        doc.update({"start": _iso(start), "end": _iso(end), "allDay": all_day})
+        if tz_name:
+            doc["timeZone"] = tz_name
+        if (doc["start"], doc["end"], doc["allDay"]) != (ev["start"], ev.get("end"), bool(ev.get("allDay"))):
+            changed.append("time")
+        if tz_name != ev.get("timeZone"):
+            changed.append("timeZone")
+
+    # Attendees: "attendees" replaces the list; addAttendees / removeAttendees adjust it.
+    attendees = list(ev.get("attendeeIds") or [])
+    if "attendees" in spec:
+        attendees = [resolve_person(team, me["id"], a) for a in spec["attendees"]]
+    attendees += [resolve_person(team, me["id"], a) for a in spec.get("addAttendees", [])]
+    drop = {resolve_person(team, me["id"], a) for a in spec.get("removeAttendees", [])}
+    attendees = [a for a in dict.fromkeys(attendees) if a and a not in drop]
+    if attendees != list(ev.get("attendeeIds") or []):
+        doc["attendeeIds"] = attendees
+        changed.append("attendees")
+
+    # Links: "case" / "item" add one; "unlinkCase" / "unlinkItem" remove one.
+    links = [dict(l) for l in ev.get("links") or []]
+    add: list[dict] = []
+    remove: list[dict] = []
+    if spec.get("case"):
+        add.append({"kind": "case", "id": find_case(str(spec["case"]), me, tenant["tenantId"])["id"]})
+    if spec.get("item") is not None:
+        add.append({"kind": "item", "id": int(spec["item"])})
+    if spec.get("unlinkCase"):
+        remove.append({"kind": "case", "id": find_case(str(spec["unlinkCase"]), me, tenant["tenantId"])["id"]})
+    if spec.get("unlinkItem") is not None:
+        remove.append({"kind": "item", "id": int(spec["unlinkItem"])})
+    added = [l for l in add if not any(_same_link(l, x) for x in links)]
+    removed = [l for l in remove if any(_same_link(l, x) for x in links)]
+    links = [x for x in links if not any(_same_link(x, rm) for rm in removed)] + added
+    if added or removed:
+        doc["links"] = links
+        changed += [f"link {l['kind']} {l['id']}" for l in added] + [f"unlink {l['kind']} {l['id']}" for l in removed]
+
+    if not changed:
+        raise NxError("Nothing to change: give title, kind, start/end/duration, location, description, attendees, reminders, case/item or unlinkCase/unlinkItem")
+
+    # A repeating event: which occurrences? Links and attendees belong to the series, like in the web app.
+    r = ev.get("recurrence")
+    scope = spec.get("scope")
+    occ = spec.get("occurrence")
+    series_only = all(c.startswith(("link ", "unlink ")) or c == "attendees" for c in changed)
+    if r and not series_only and scope not in ("all", "this"):
+        raise NxError(f"'{ev.get('title')}' repeats ({_event_when(ev)}). Say \"scope\": \"all\" for the whole series, or \"scope\": \"this\" with \"occurrence\": \"YYYY-MM-DD\" for one day. (\"This and following\" is in the web app.)")
+    if r and scope == "this":
+        if not occ:
+            raise NxError('scope "this" needs "occurrence": "YYYY-MM-DD" (the day to change)')
+        if occ in (r.get("exceptions") or []):
+            raise NxError(f"{occ} is already detached from the series (changed or cancelled): edit that day's own event instead")
+        base_start, base_end, _ = _event_times(ev)
+        day = datetime.fromisoformat(occ).date()
+        if not timing:  # the copy keeps the series' hours on that day
+            o_start = base_start.replace(year=day.year, month=day.month, day=day.day)
+            doc.update({"start": _iso(o_start), "end": _iso(o_start + (base_end - base_start))})
+        copy = {**{k: v for k, v in doc.items() if k != "_v"}, "id": new_id("ev-"), "recurrence": None, "createdAt": stamp, "createdBy": me["id"], "updatedAt": stamp}
+        series = {**ev, "recurrence": {**r, "exceptions": [*(r.get("exceptions") or []), occ]}, "updatedAt": stamp}
+        when = _event_when(copy)
+        summary = {"event": ev["id"], "title": copy["title"], "scope": f"only {occ}", "changes": changed, "when": when}
+        if args.dry_run:
+            print(json.dumps({**summary, "newEvent": copy, "seriesExceptions": series["recurrence"]["exceptions"]}, indent=2, ensure_ascii=False))
+            return
+        api("PUT", f"/data/events/{ev['id']}", series)
+        api("POST", "/data/events", copy)
+        for lnk in copy.get("links") or []:
+            _log_on(lnk["kind"], lnk["id"], f"Event changed for {day.strftime('%a %b %d')} only: {copy['title']} · {when}", me["id"])
+        print(json.dumps({**summary, "id": copy["id"], "url": f"{BASE}/#/calendar"}, indent=2, ensure_ascii=False))
+        return
+
+    doc["updatedAt"] = stamp
+    when = _event_when(doc)
+    summary = {"event": ev["id"], "tenant": tenant["name"], "title": doc["title"], "changes": changed, "when": when, "attendees": [names.get(a, a) for a in doc.get("attendeeIds") or []], "links": doc.get("links") or []}
+    if args.dry_run:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return
+    api("PUT", f"/data/events/{ev['id']}", doc)
+    # Like the web app: new links hear about the event, kept ones about a new time, removed ones that it's gone.
+    for lnk in added:
+        _log_on(lnk["kind"], lnk["id"], f"Linked event: {doc['title']} · {when}" if r else f"Event scheduled: {doc['title']} · {when}", me["id"])
+    if "time" in changed:
+        for lnk in [l for l in links if not any(_same_link(l, a) for a in added)]:
+            _log_on(lnk["kind"], lnk["id"], f"Event rescheduled: {doc['title']} · {when}", me["id"])
+    for lnk in removed:
+        _log_on(lnk["kind"], lnk["id"], f"Unlinked event: {doc['title']}", me["id"])
+    print(json.dumps({**summary, "url": f"{BASE}/#/calendar"}, indent=2, ensure_ascii=False))
+
+
 # ------------------------------------------------------------------ tickets
 
 
@@ -681,7 +901,13 @@ def main() -> int:
     ls.add_argument("--open", action="store_true")
     ls.add_argument("--type", choices=sorted(TYPES))
     ls.set_defaults(fn=cmd_list)
-    for name, fn, what in (("create", cmd_create, "work items plan"), ("event", cmd_event, "event"), ("case-update", cmd_case_update, "ticket update")):
+    ev = sub.add_parser("events")
+    ev.add_argument("tenant")
+    ev.add_argument("--from", dest="from_", help="YYYY-MM-DD: events that end on or after this day")
+    ev.add_argument("--to", help="YYYY-MM-DD: events that start on or before this day")
+    ev.add_argument("--search", help="part of the title")
+    ev.set_defaults(fn=cmd_events)
+    for name, fn, what in (("create", cmd_create, "work items plan"), ("event", cmd_event, "event"), ("event-update", cmd_event_update, "event change"), ("case-update", cmd_case_update, "ticket update")):
         sp = sub.add_parser(name)
         sp.add_argument("plan", help=f"{what} as a JSON file, or - for stdin")
         sp.add_argument("--dry-run", action="store_true", help="resolve names and show what would change; change nothing")
