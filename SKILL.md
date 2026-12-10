@@ -23,6 +23,27 @@ Answer in the user's language. **Titles, descriptions and notes follow what the 
 (Spanish is fine). Descriptions, notes and GCI sections are Markdown; a line `[ ] something` is a
 to-do the user can tick in the app.
 
+## Python (check before the first command)
+
+`nx` needs Python 3.8+. Before the first `nx` command in a session, run the setup check from this
+skill's folder — it only prints the command to use when Python is already there:
+
+- macOS / Linux: `sh scripts/setup.sh --check`
+- Windows (PowerShell): `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -Check`
+
+It ends with `Run nx with: <command>` — use exactly that command as `nx` (on Windows it is often
+`py -3 …\nx.py`). If it says Python was not found:
+
+1. Tell the user and ask to install it ("Python no está instalado; ¿lo instalo?"). Installing
+   software changes their computer: wait for a yes.
+2. Run the same script **without** `--check` / `-Check`. It installs Python with what the system has:
+   winget on Windows (per user, no admin), Homebrew or Apple's Command Line Tools on macOS, and
+   apt / dnf / yum / pacman / zypper / apk on Linux (may ask for the sudo password — let the user type it).
+   On Windows it also installs `tzdata` (time zones for events).
+3. If it says to open a new terminal or to finish an installer window (macOS Command Line Tools),
+   tell the user, then run the check again.
+4. If nothing works, point to https://www.python.org/downloads/ ("Add python.exe to PATH" on Windows).
+
 ## The token (first use)
 
 `nx` acts as the user through a personal API token. If a command says "No API token" or "401", ask

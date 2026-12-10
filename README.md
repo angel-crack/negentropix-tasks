@@ -9,8 +9,8 @@ from the chat:
 - list what's in a sprint.
 
 It's a `SKILL.md`, which the agent reads, plus `scripts/nx.py`, which talks to the Negentropix API.
-The script needs Python 3.8 or newer and only the standard library: there's nothing to `pip install`.
-On Windows, `timeZone` also needs `pip install tzdata`.
+The script needs Python 3.8 or newer and only the standard library. If Python is missing,
+`scripts/setup.sh` or `scripts/setup.ps1` installs it (see step 2).
 
 ## 1. Install
 
@@ -34,7 +34,28 @@ git clone https://github.com/angel-crack/negentropix-tasks "$HOME\.agents\skills
 
 Restart Codex (or Claude Code) so it finds the skill. In Codex, `/skills` lists it.
 
-## 2. Your token (once per computer)
+## 2. Python
+
+The script needs Python 3.8 or newer. The agent checks for it on its own and offers to install it,
+or you can do it yourself from the skill's folder:
+
+```bash
+sh scripts/setup.sh                                           # macOS / Linux
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1     # Windows
+```
+
+If Python is already there, it just confirms it. If not, it installs it:
+
+- **Windows:** with winget, for your user only, no admin needed. It also installs `tzdata`.
+- **macOS:** with Homebrew, or with Apple's Command Line Tools.
+- **Linux:** with apt, dnf, pacman or your distro's package manager.
+
+It ends by printing the command to run `nx` with.
+
+## 3. Your token (once per computer)
 
 1. Sign in at **negentropix.app** → **Settings → Integrations → API tokens → Create token**.
    Give it a name like "Codex · my laptop", then click **Copy**.
@@ -54,7 +75,7 @@ Restart Codex (or Claude Code) so it finds the skill. In Codex, `/skills` lists 
 Never paste the token into the chat. To stop using it on a computer, run `nx.py logout`. To revoke it
 everywhere, do it in **Settings → API tokens**.
 
-## 3. Use it
+## 4. Use it
 
 Talk to the agent normally:
 
