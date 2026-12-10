@@ -42,10 +42,10 @@ from datetime import datetime, timedelta, timezone
 BASE = os.environ.get("NEGENTROPIX_URL", "https://negentropix.app").rstrip("/")
 SERVICE = "negentropix-api"
 TYPES = {"feature", "story", "task", "bug"}
-STATUSES = {"new", "committed", "inProgress", "done"}
+STATUSES = {"new", "committed", "inProgress", "done", "onHold"}
 TYPE_LABEL = {"feature": "Feature", "story": "User Story", "task": "Task", "bug": "Bug"}
 EVENT_KINDS = {"meeting", "maintenance", "followUp", "deadline", "reminder"}
-CASE_STATUS = {"open": "Open", "inProgress": "In Progress", "waitingCustomer": "Waiting on Customer", "monitoring": "Monitoring", "closed": "Closed"}
+CASE_STATUS = {"open": "Open", "inProgress": "In Progress", "waitingCustomer": "Waiting on Customer", "monitoring": "Monitoring", "onHold": "On Hold", "closed": "Closed"}
 GCI_FIELDS = ("problemDescription", "currentStatus", "actionPlan")
 
 # Windows consoles may not be UTF-8: never crash on an accent or an arrow.
@@ -859,6 +859,8 @@ def cmd_case_update(args) -> None:
         if status != c.get("status"):
             doc["status"] = status
             doc["closedAt"] = (c.get("closedAt") if c.get("status") == "closed" else stamp) if status == "closed" else None
+            # On Hold remembers where it was, so "Bring back" in the app returns it there.
+            doc["heldFrom"] = (c.get("heldFrom") if c.get("status") == "onHold" else c.get("status")) if status == "onHold" else None
             new_entries.append(entry(me["id"], f"Status changed from {CASE_STATUS.get(c.get('status'), c.get('status'))} to {CASE_STATUS[status]}"))
             changed.append(f"status → {CASE_STATUS[status]}")
 

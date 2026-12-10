@@ -104,7 +104,7 @@ Never ask for the token in the chat, never print it, never put it in a file, a c
   overrides them (tags are merged).
 - `sprint`: `"active"`, `"next"`, `"backlog"` (or omit), or a sprint name.
 - `project`: key, name or id. `priority`: 1 Critical, 2 High, 3 Medium, 4 Low.
-  `status`: new, committed, inProgress, done. `effort`: minutes.
+  `status`: new, committed, inProgress, done, onHold (parked: off the board, listed apart). `effort`: minutes.
 - `case`: links the item to a ticket by its number.
 - `story.type` may be `"feature"` or `"bug"`. **Tasks under an existing item**: drop `story`, add
   `"parent": 161`. **Loose tasks**: only `tasks`.
@@ -187,7 +187,8 @@ notes. Read it before rewriting the GCI, so a section is updated, not overwritte
 - `case`: the number (a unique part of it works: `"1234"`); add `"tenant"` if two tenants share it.
 - `gci`: any of `problemDescription`, `currentStatus`, `actionPlan`. Only the sections given change;
   the previous GCI is kept in the ticket's GCI history, and the timeline says "GCI updated".
-- `status`: open, inProgress, waitingCustomer, monitoring, closed (logged like the web app).
+- `status`: open, inProgress, waitingCustomer, monitoring, onHold, closed (logged like the web app).
+  On Hold parks the ticket out of the list; the app's On Hold section brings it back.
 - `note` / `annotation`: a string or a list. Notes are the working log; annotations are highlights.
 - `--dry-run` shows the new GCI and the entries without saving.
 
