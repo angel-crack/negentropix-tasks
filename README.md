@@ -4,9 +4,13 @@ A skill for **Claude Code** and **OpenAI Codex** that works with [Negentropix](h
 from the chat:
 
 - create User Stories, Features and Tasks, and **assign them to someone by name**;
-- schedule **calendar events** and invite people;
-- **update a ticket by its number**: GCI, status, notes and annotations;
+- schedule and edit **calendar events** and invite people;
+- **tickets**: list, create, read, update (fields, GCI, status, devices, notes, annotations) and delete;
+- **documentation**: list, read, create, edit, move and delete **wiki pages and folders**;
 - list what's in a sprint.
+
+The skill keeps itself up to date: the first thing the agent does in a session is `nx update`
+(a `git pull` of the skill's folder).
 
 It's a `SKILL.md`, which the agent reads, plus `scripts/nx.py`, which talks to the Negentropix API.
 The script needs Python 3.8 or newer and only the standard library. If Python is missing,
@@ -83,6 +87,8 @@ Talk to the agent normally:
 - "Agéndame una ventana de mantenimiento el viernes 22:00–23:30 con María, ligada al CS0001234"
 - "Actualiza el GCI del CS0001234: current status escalado al vendor, action plan recolectar logs"
 - "Agrega una nota al caso 1234: el cliente confirma que persiste"
+- "Abre el ticket CS0001234 en Acme, severidad 2, para David: los teléfonos del sitio B no registran"
+- "Documenta en el wiki de Rutgers, en Runbooks/CUCM, los pasos del upgrade de Camden"
 - "¿Qué tengo abierto en el sprint activo?"
 
 The agent shows you a draft first and only writes to Negentropix after you say yes.
@@ -90,8 +96,11 @@ Every action uses your account and your roles: in a tenant where you're a viewer
 
 ## Update
 
+The agent runs `nx update` (a `git pull` of the skill's folder) at the start of every session, and
+re-reads `SKILL.md` when it changed. To do it by hand:
+
 ```bash
-cd ~/.agents/skills/negentropix-tasks && git pull
+python3 ~/.agents/skills/negentropix-tasks/scripts/nx.py update
 ```
 
 ## Commands (reference)
@@ -104,8 +113,17 @@ nx create <plan.json> [--dry-run]
 nx event <event.json> [--dry-run]
 nx events <tenant> [--from D] [--to D] [--search text]
 nx event-update <update.json> [--dry-run]
+nx update
+nx cases <tenant> [--open] [--mine] [--search text]
 nx case <number> [--tenant T]
+nx case-create <ticket.json> [--dry-run]
 nx case-update <update.json> [--dry-run]
+nx case-delete <number> [--tenant T] [--dry-run]
+nx docs [tenant|shared|all] [--search text] [--content]
+nx doc <id|Folder/Page> [--vault V]
+nx doc-create <page.json> [--dry-run]
+nx doc-update <change.json> [--dry-run]
+nx doc-delete <id|Folder/Page> [--vault V] [--dry-run]
 ```
 
 The JSON formats are in [SKILL.md](SKILL.md).

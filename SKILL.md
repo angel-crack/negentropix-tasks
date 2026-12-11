@@ -1,6 +1,6 @@
 ---
 name: negentropix-tasks
-description: Work with Negentropix (negentropix.app) straight from the chat through its API — create User Stories, Features and Tasks and assign them to someone by name, schedule calendar events with attendees, and update a ticket (case) by its number — its GCI, status, notes and annotations. Use whenever the user says things like "ponme esto como tarea", "créame una user story con tasks y asígnasela a María", "agéndame una reunión el jueves a las 3 con …", "actualiza el GCI del CS0001234", "agrega una nota al caso …", "¿qué tengo en el sprint?", or /negentropix-tasks — instead of driving the website in a browser.
+description: Work with Negentropix (negentropix.app) straight from the chat through its API — create User Stories, Features and Tasks and assign them to someone by name, schedule and edit calendar events with attendees, create, read, update and delete tickets (cases) — their fields, GCI, status, devices, notes and annotations — and create, read, edit, move and delete documentation (wiki pages and folders). Use whenever the user says things like "ponme esto como tarea", "créame una user story con tasks y asígnasela a María", "agéndame una reunión el jueves a las 3 con …", "abre un ticket CS0001234", "actualiza el GCI del CS0001234", "agrega una nota al caso …", "documenta esto en el wiki", "¿qué dice la página de …?", "¿qué tengo en el sprint?", or /negentropix-tasks — instead of driving the website in a browser.
 ---
 
 # Negentropix from the chat
@@ -9,7 +9,22 @@ Everything goes through `scripts/nx.py` in this skill's folder (Python 3.8+, sta
 macOS, Windows and Linux). Below, `nx` means `python3 <this skill's folder>/scripts/nx.py`
 (on Windows `py` or `python` instead of `python3`).
 
+## First: update the skill
+
+**Before anything else in a session, run `nx update`** (a `git pull` of this skill's folder). It
+prints a JSON `status`:
+
+- `up-to-date` → go on.
+- `updated` → if `reloadSkill` is `true`, **read this SKILL.md again** before going on: the
+  instructions changed. Tell the user in one line that the skill was updated (`changes`).
+- `offline`, `not-updated` or `skipped` → go on with the version already here and mention the
+  `reason` in one line (e.g. no network, local changes in the folder, not a git clone). Never
+  `git reset`, `stash` or discard anything in the skill folder to force the update.
+
+Run it once per session, not before every command.
+
 ```bash
+nx update                               # git pull this skill (first, once per session)
 nx me                                   # who am I, my tenants and roles
 nx context <tenant>                     # projects, open sprints, people of a tenant (JSON)
 nx list <tenant> --sprint active --open # items, with who they're assigned to
@@ -17,8 +32,16 @@ nx create plan.json [--dry-run]         # work items
 nx event event.json [--dry-run]         # a calendar event with attendees
 nx events <tenant> [--from D] [--to D] [--search text]   # events with their ids
 nx event-update update.json [--dry-run] # change an event: time, details, attendees, links
+nx cases <tenant> [--open] [--mine] [--search text]   # tickets
 nx case CS0001234                       # a ticket: status, GCI, latest notes
-nx case-update update.json [--dry-run]  # a ticket's GCI, status, notes, annotations
+nx case-create ticket.json [--dry-run]  # a new ticket
+nx case-update update.json [--dry-run]  # a ticket's fields, GCI, status, devices, notes, annotations
+nx case-delete CS0001234 [--dry-run]    # delete a ticket for good
+nx docs [tenant|shared|all] [--search text] [--content]   # wiki pages and folders
+nx doc <id|Folder/Page> [--vault V]     # read a wiki page
+nx doc-create page.json [--dry-run]     # a new wiki page or folder
+nx doc-update change.json [--dry-run]   # rewrite, append to, rename or move a page
+nx doc-delete <id|Folder/Page> [--vault V] [--dry-run]   # delete a page/folder for good
 ```
 
 Answer in the user's language. **Titles, descriptions and notes follow what the user writes**
@@ -166,10 +189,39 @@ Never ask for the token in the chat, never print it, never put it in a file, a c
 - Always `--dry-run` first and show the changes; editing is outward-facing (attendees get the update
   and Google Calendar syncs).
 
-## Tickets — `nx case` and `nx case-update update.json`
+## Tickets — `nx cases`, `nx case`, `nx case-create`, `nx case-update`, `nx case-delete`
 
-`nx case CS0001234` shows the ticket: status, severity, owner, the three GCI sections and the latest
-notes. Read it before rewriting the GCI, so a section is updated, not overwritten blindly.
+`nx cases <tenant> --open` lists tickets as `NUMBER [status · severity] title → owner · customer`
+(`--mine`, `--search amgen`). `nx case CS0001234` shows one: status, severity, owner, the three GCI
+sections and the latest notes. Read it before rewriting the GCI, so a section is updated, not
+overwritten blindly.
+
+**Create** — `nx case-create ticket.json`:
+
+```json
+{
+  "tenant": "Acme",
+  "number": "CS0001234",
+  "title": "Phones not registering in site B",
+  "customer": "Acme Corp",
+  "severity": 2,
+  "owner": "David",
+  "type": "case",
+  "externalUrl": "https://acme.service-now.com/…",
+  "devices": ["cucm-pub.acme.com", {"fqdn": "cucm-sub1.acme.com", "role": "Subscriber"}],
+  "problemDescription": "Since 9:00 phones in site B show Registering…",
+  "note": "Opened from the customer's email."
+}
+```
+
+- Required: `tenant`, `number`, `title`. The number must be new in that tenant (it stops and links
+  the existing one: use `case-update`).
+- `type`: case, csTask, pagerDuty, ritm, incident, change. Omitted, it's guessed from the number
+  (CSTASK…, RITM…, INC…, CHG…, otherwise case). `severity` 1–4 or "S2" (default 3). `status` default
+  open. `owner` like `assignee` (default me). Optional `gci` (the three sections), `note(s)`,
+  `annotation(s)`.
+
+**Update** — `nx case-update update.json`:
 
 ```json
 {
@@ -179,6 +231,9 @@ notes. Read it before rewriting the GCI, so a section is updated, not overwritte
     "actionPlan": "[ ] Collect debugs\n[ ] Retest with the customer on Monday"
   },
   "status": "inProgress",
+  "severity": 2,
+  "owner": "Maria",
+  "addDevices": ["cucm-sub2.acme.com"],
   "note": "Spoke with the customer: the issue persists after the reboot.",
   "annotation": "Root cause is likely the routing order."
 }
@@ -189,14 +244,64 @@ notes. Read it before rewriting the GCI, so a section is updated, not overwritte
   the previous GCI is kept in the ticket's GCI history, and the timeline says "GCI updated".
 - `status`: open, inProgress, waitingCustomer, monitoring, onHold, closed (logged like the web app).
   On Hold parks the ticket out of the list; the app's On Hold section brings it back.
+- Fields: `title`, `customer`, `number` (renumber), `type`, `severity`, `owner`, `externalUrl`
+  (`""` removes it), `addDevices` / `removeDevices` (by fqdn). Severity, owner, link and device
+  changes are logged in the timeline like the web app.
 - `note` / `annotation`: a string or a list. Notes are the working log; annotations are highlights.
-- `--dry-run` shows the new GCI and the entries without saving.
+- `--dry-run` shows the changes, the new GCI and the entries without saving.
+
+**Delete** — `nx case-delete CS0001234`. **Permanent**: the ticket, its GCI history and notes are
+gone. Always run `--dry-run` first, show what it prints (title, notes, linked items and events that
+stay) and ask "¿Lo borro definitivamente?". Wait for a clear yes in the chat, even if the first
+message asked for it. Suggest closing it instead (`"status": "closed"`) when the history matters.
+
+## Documentation (wiki) — `nx docs`, `nx doc`, `nx doc-create`, `nx doc-update`, `nx doc-delete`
+
+The wiki has one vault per tenant plus **Shared** (`"shared"`). Pages are Markdown (callouts like
+`> [!tip]`, `[[Page name]]` links and `[ ]` to-dos work); drawings and files are only shown, not
+edited, here.
+
+- `nx docs rutgers --search cucm` lists `w-… [page|folder|drawing|file] Vault: Folder/Page`
+  (`--content` also searches inside pages; no vault = all of them).
+- `nx doc "Runbooks/CUCM upgrade" --vault rutgers` prints the page. A page is named by its id, its
+  path or a unique part of its name. **Read a page before rewriting it.**
+
+**Create** — `nx doc-create page.json`:
+
+```json
+{
+  "vault": "Rutgers",
+  "folder": "Runbooks/CUCM",
+  "name": "Camden upgrade 15 SU5",
+  "content": "# Camden upgrade 15 SU5\n\n## Steps\n- [ ] Backup\n- [ ] Switch version"
+}
+```
+
+- `vault`: a tenant or `"shared"`. `folder`: a path; missing folders are created. `"kind": "folder"`
+  makes just a folder. A long page can come from a file: `"contentFile": "/path/page.md"`.
+  Without `content` the page starts with `# <name>`. A name already in that folder stops (use doc-update).
+
+**Update** — `nx doc-update change.json` (only the fields given change):
+
+```json
+{ "doc": "Runbooks/CUCM/Camden upgrade 15 SU5", "vault": "Rutgers",
+  "append": "## Result\nDone on 12/14, no issues." }
+```
+
+- `content` / `contentFile` replace the whole page; `append` adds at the end (safer for logs).
+- `name` renames (the `# Title` follows when it matched the old name); `folder` moves it inside the
+  vault (`""` = top level); `toVault` moves it, and what's inside a folder, to another vault.
+- Rewriting a page someone wrote: show the `--dry-run` (characters before/after) and the new text
+  first.
+
+**Delete** — `nx doc-delete <page> --vault V`. **Permanent** (the wiki has no trash) and a folder
+takes everything inside. Always `--dry-run` first, show the list it prints and wait for a clear yes.
 
 ## Reading
 
 - `nx list <tenant> [--sprint active|next|backlog|<name>] [--mine] [--open] [--type story|task|bug|feature]`
   prints `#id [Type · status · estimate] title → assignee`. Summarise it; don't dump it.
-- Links: items `https://negentropix.app/#/boards/<id>`, tickets `…/#/tickets/<id>`, `…/#/calendar`.
+- Links: items `https://negentropix.app/#/boards/<id>`, tickets `…/#/tickets/<id>`, wiki `…/#/wiki/<id>`, `…/#/calendar`.
 
 ## Limits
 

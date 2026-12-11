@@ -8,6 +8,7 @@ Auth: a personal API token (Negentropix → Settings → Integrations → API to
     (%APPDATA%\\negentropix\\token or ~/.config/negentropix/token).
 NEGENTROPIX_URL overrides https://negentropix.app. The token is never printed.
 
+    nx update                git pull this skill (run first in every session)
     nx login                 save a token: from the clipboard if it holds one, otherwise asks (hidden)
     nx logout                forget it on this computer
     nx me                    who am I, my tenants and roles
@@ -17,8 +18,16 @@ NEGENTROPIX_URL overrides https://negentropix.app. The token is never printed.
     nx event <event.json|-> [--dry-run]        a calendar event with attendees
     nx events <tenant> [--from D] [--to D] [--search text]   calendar events (ids to edit)
     nx event-update <update.json|-> [--dry-run] change an event: time, details, attendees, links
+    nx cases <tenant> [--open] [--mine] [--search text]   tickets
     nx case <number> [--tenant T]              a ticket: status, GCI and latest notes
-    nx case-update <update.json|-> [--dry-run] a ticket's GCI, status, notes and annotations
+    nx case-create <ticket.json|-> [--dry-run] a new ticket
+    nx case-update <update.json|-> [--dry-run] a ticket's fields, GCI, status, devices, notes and annotations
+    nx case-delete <number> [--tenant T] [--dry-run]   delete a ticket for good
+    nx docs [vault|all] [--search text] [--content]    wiki pages and folders (vault = tenant or "shared")
+    nx doc <id|path> [--vault V]               read a wiki page
+    nx doc-create <page.json|-> [--dry-run]    a new wiki page or folder (folders created as needed)
+    nx doc-update <change.json|-> [--dry-run]  rewrite, append to, rename or move a page
+    nx doc-delete <id|path> [--vault V] [--dry-run]   delete a page or folder (and what's inside) for good
 
 Only the standard library: runs with python3.8+ on macOS, Windows and Linux.
 """
@@ -317,6 +326,38 @@ def cmd_login(args) -> None:
 def cmd_logout(_args) -> None:
     _forget_token()
     print("Token removed from this computer (it stays valid on the server until you revoke it in Settings).")
+
+
+def cmd_update(_args) -> None:
+    """git pull the skill's own folder, so the agent works with the latest SKILL.md and nx.py."""
+    folder = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def git(*a: str):
+        return subprocess.run(["git", "-C", folder, *a], capture_output=True, text=True, timeout=60)
+
+    def done(status: str, **extra) -> None:
+        print(json.dumps({"status": status, "folder": folder, **extra}, indent=2, ensure_ascii=False))
+
+    if not shutil.which("git"):
+        return done("skipped", reason="git is not installed: update by downloading the repository again")
+    if git("rev-parse", "--is-inside-work-tree").returncode != 0:
+        return done("skipped", reason="this folder is not a git clone: reinstall with git clone to get updates")
+    before = git("rev-parse", "HEAD").stdout.strip()
+    try:
+        pulled = git("pull", "--ff-only", "--quiet")
+    except subprocess.TimeoutExpired:
+        return done("offline", reason="git pull took too long; using the version already here", version=before[:7])
+    if pulled.returncode != 0:
+        reason = (pulled.stderr or pulled.stdout).strip().splitlines()
+        return done("not-updated", reason=reason[-1] if reason else "git pull failed", version=before[:7],
+                    hint="no network, or local changes in the skill folder: run git status there")
+    after = git("rev-parse", "HEAD").stdout.strip()
+    if after == before:
+        return done("up-to-date", version=after[:7])
+    files = git("diff", "--name-only", before, after).stdout.split()
+    log = git("log", "--format=%h %s", f"{before}..{after}").stdout.strip().splitlines()
+    done("updated", **{"from": before[:7], "to": after[:7], "changes": log, "files": files,
+         "reloadSkill": "SKILL.md" in files})
 
 
 def cmd_me(_args) -> None:
@@ -864,6 +905,54 @@ def cmd_case_update(args) -> None:
             new_entries.append(entry(me["id"], f"Status changed from {CASE_STATUS.get(c.get('status'), c.get('status'))} to {CASE_STATUS[status]}"))
             changed.append(f"status → {CASE_STATUS[status]}")
 
+    # Ticket fields, logged like the web app does.
+    team = team_of(c["tenantId"])
+    names = {p["id"]: p["name"] for p in team}
+    for key in ("title", "customer", "number"):
+        if key in spec and key != "case" and str(spec[key]).strip() != (c.get(key) or ""):
+            value = str(spec[key]).strip()
+            if key in ("title", "number") and not value:
+                raise NxError(f"{key} can't be empty")
+            if key == "number" and any(fold(x.get("number")) == fold(value) and x["id"] != c["id"] for x in tenant_docs("cases", c["tenantId"])):
+                raise NxError(f"{tenant['name']} already has a ticket {value}")
+            doc[key] = value
+            changed.append(key)
+    if "type" in spec and spec["type"] != c.get("type"):
+        doc["type"] = _case_type(spec["type"])
+        changed.append("type")
+    if "severity" in spec:
+        sev = _severity(spec["severity"])
+        if sev != c.get("severity"):
+            doc["severity"] = sev
+            new_entries.append(entry(me["id"], f"Severity changed from S{c.get('severity')} to S{sev}"))
+            changed.append(f"severity → S{sev}")
+    if "owner" in spec:
+        owner = resolve_person(team, me["id"], spec["owner"])
+        if owner != c.get("ownerId"):
+            doc["ownerId"] = owner
+            new_entries.append(entry(me["id"], f"Owner changed to {names.get(owner, 'Unassigned')}"))
+            changed.append(f"owner → {names.get(owner, 'nobody')}")
+    if "externalUrl" in spec:
+        url = (spec["externalUrl"] or "").strip() or None
+        if url != (c.get("externalUrl") or None):
+            doc["externalUrl"] = url
+            new_entries.append(entry(me["id"], "External link removed" if not url else f"External link {'changed' if c.get('externalUrl') else 'added'}: {url}"))
+            changed.append("externalUrl")
+    devices = list(c.get("devices") or [])
+    for d in [_device(x) for x in spec.get("addDevices") or []]:
+        if not any(fold(x.get("fqdn")) == fold(d["fqdn"]) for x in devices):
+            devices.append(d)
+            new_entries.append(entry(me["id"], f"Device added: {d['fqdn']}"))
+            changed.append(f"device + {d['fqdn']}")
+    for name in spec.get("removeDevices") or []:
+        gone = [x for x in devices if fold(x.get("fqdn")) == fold(name)]
+        devices = [x for x in devices if x not in gone]
+        for x in gone:
+            new_entries.append(entry(me["id"], f"Device removed: {x['fqdn']}"))
+            changed.append(f"device - {x['fqdn']}")
+    if devices != list(c.get("devices") or []):
+        doc["devices"] = devices
+
     for key, kind in (("note", "note"), ("annotation", "annotation")):
         values = spec.get(key) or spec.get(key + "s") or []
         for text in [values] if isinstance(values, str) else values:
@@ -871,15 +960,402 @@ def cmd_case_update(args) -> None:
                 new_entries.append(entry(me["id"], str(text).strip(), kind))
                 changed.append(kind)
 
-    if not new_entries:
-        raise NxError("Nothing to change: give gci, status, note(s) or annotation(s)")
+    if not new_entries and not changed:
+        raise NxError("Nothing to change: give gci, status, title, customer, number, type, severity, owner, externalUrl, addDevices/removeDevices, note(s) or annotation(s)")
     doc["timeline"] = [*reversed(new_entries), *(c.get("timeline") or [])]
     doc["updatedAt"] = stamp
     if args.dry_run:
         print(json.dumps({"case": c.get("number"), "changes": changed, "gci": doc.get("gci"), "newTimelineEntries": new_entries}, indent=2, ensure_ascii=False))
         return
     api("PUT", f"/data/cases/{c['id']}", doc)
-    print(json.dumps({"case": c.get("number"), "title": c.get("title"), "tenant": tenant["name"], "changes": changed, "url": case_link(c["id"])}, indent=2, ensure_ascii=False))
+    print(json.dumps({"case": doc.get("number"), "title": doc.get("title"), "tenant": tenant["name"], "changes": changed, "url": case_link(c["id"])}, indent=2, ensure_ascii=False))
+
+
+CASE_TYPES = {"case": "Case", "csTask": "CS Task", "pagerDuty": "PagerDuty", "ritm": "RITM", "incident": "Incident", "change": "Change"}
+
+
+def _case_type(value) -> str:
+    v = fold(value).replace(" ", "").replace("_", "")
+    for key, label in CASE_TYPES.items():
+        if v in (fold(key), fold(label).replace(" ", "")):
+            return key
+    raise NxError(f"type must be one of {', '.join(CASE_TYPES)}")
+
+
+def _severity(value) -> int:
+    try:
+        sev = int(str(value).strip().upper().lstrip("S"))
+    except ValueError:
+        sev = 0
+    if sev not in (1, 2, 3, 4):
+        raise NxError("severity is 1 (critical) to 4 (low), or S1–S4")
+    return sev
+
+
+def _device(value) -> dict:
+    if isinstance(value, str):
+        value = {"fqdn": value}
+    fqdn = str(value.get("fqdn") or "").strip()
+    if not fqdn:
+        raise NxError('A device needs "fqdn"')
+    return {"id": new_id("d"), "fqdn": fqdn, "role": str(value.get("role") or "").strip()}
+
+
+def _guess_type(number: str) -> str:
+    n = number.upper()
+    for prefix, kind in (("CSTASK", "csTask"), ("RITM", "ritm"), ("INC", "incident"), ("CHG", "change"), ("CS", "case")):
+        if n.startswith(prefix):
+            return kind
+    return "case"
+
+
+def cmd_cases(args) -> None:
+    me = api("GET", "/me")
+    t = resolve_tenant(me, args.tenant)
+    names = {p["id"]: p["name"] for p in team_of(t["tenantId"])}
+    cases = tenant_docs("cases", t["tenantId"])
+    if args.open:
+        cases = [c for c in cases if c.get("status") not in ("closed", "onHold")]
+    if args.mine:
+        cases = [c for c in cases if c.get("ownerId") == me["id"]]
+    if args.search:
+        w = fold(args.search)
+        cases = [c for c in cases if w in fold(f"{c.get('number')} {c.get('title')} {c.get('customer')}")]
+    cases.sort(key=lambda c: (c.get("status") == "closed", c.get("severity") or 9, c.get("updatedAt") or ""), reverse=False)
+    if not cases:
+        print("No tickets match.")
+        return
+    for c in cases:
+        print(f"{c.get('number')} [{CASE_STATUS.get(c.get('status'), c.get('status'))} · S{c.get('severity')}] {c.get('title')} → {names.get(c.get('ownerId'), 'nobody')}"
+              + (f" · {c['customer']}" if c.get("customer") else ""))
+
+
+def cmd_case_create(args) -> None:
+    spec = read_json(args.plan)
+    me = api("GET", "/me")
+    if not spec.get("tenant"):
+        raise NxError('Say which tenant: "tenant": "Acme"')
+    tenant = resolve_tenant(me, spec["tenant"])
+    require_write(tenant)
+    number = str(spec.get("number") or "").strip()
+    title = str(spec.get("title") or "").strip()
+    if not number or not title:
+        raise NxError('A ticket needs "number" (CS0001234, RITM…, CHG…) and "title"')
+    existing = tenant_docs("cases", tenant["tenantId"])
+    dup = next((c for c in existing if fold(c.get("number")) == fold(number)), None)
+    if dup:
+        raise NxError(f"{tenant['name']} already has {dup['number']} ({dup.get('title')}): use case-update. {case_link(dup['id'])}")
+    team = team_of(tenant["tenantId"])
+    names = {p["id"]: p["name"] for p in team}
+    status = spec.get("status", "open")
+    if status not in CASE_STATUS:
+        raise NxError(f"status must be one of {', '.join(CASE_STATUS)}")
+    stamp = now_iso()
+    gci_in = spec.get("gci") or {}
+    gci = {k: str(gci_in.get(k, "")).strip() for k in GCI_FIELDS}
+    if spec.get("problemDescription"):
+        gci["problemDescription"] = str(spec["problemDescription"]).strip()
+    timeline = [entry(me["id"], "Ticket created via API (nx)")]
+    for key, kind in (("note", "note"), ("annotation", "annotation")):
+        values = spec.get(key) or spec.get(key + "s") or []
+        for text in [values] if isinstance(values, str) else values:
+            if str(text).strip():
+                timeline.insert(0, entry(me["id"], str(text).strip(), kind))
+    doc = {
+        "id": new_id("c"),
+        "tenantId": tenant["tenantId"],
+        "number": number,
+        "type": _case_type(spec["type"]) if spec.get("type") else _guess_type(number),
+        "title": title,
+        "customer": str(spec.get("customer") or "").strip(),
+        "severity": _severity(spec.get("severity", 3)),
+        "status": status,
+        "ownerId": resolve_person(team, me["id"], spec.get("owner", "me")),
+        "devices": [_device(d) for d in spec.get("devices") or []],
+        "spaces": [],
+        "gci": {**gci, "updatedAt": stamp, "updatedBy": me["id"]},
+        "gciHistory": [],
+        "timeline": timeline,
+        "externalUrl": (spec.get("externalUrl") or "").strip() or None,
+        "closedAt": stamp if status == "closed" else None,
+        "heldFrom": None,
+        "createdAt": stamp,
+        "updatedAt": stamp,
+    }
+    summary = {"tenant": tenant["name"], "number": number, "type": CASE_TYPES[doc["type"]], "title": title, "severity": f"S{doc['severity']}",
+               "status": CASE_STATUS[status], "owner": names.get(doc["ownerId"], "nobody"), "devices": [d["fqdn"] for d in doc["devices"]]}
+    if args.dry_run:
+        print(json.dumps({**summary, "gci": {k: v for k, v in gci.items() if v}}, indent=2, ensure_ascii=False))
+        return
+    saved = api("POST", "/data/cases", doc)
+    print(json.dumps({**summary, "url": case_link(saved["id"])}, indent=2, ensure_ascii=False))
+
+
+def cmd_case_delete(args) -> None:
+    me = api("GET", "/me")
+    c = find_case(args.number, me, args.tenant)
+    tenant = next(t for t in me["tenants"] if t["tenantId"] == c["tenantId"])
+    require_write(tenant)
+    items = [i for i in tenant_docs("workItems", c["tenantId"]) if i.get("caseId") == c["id"]]
+    events = [e for e in tenant_docs("events", c["tenantId"]) if any(l.get("kind") == "case" and l.get("id") == c["id"] for l in e.get("links") or [])]
+    summary = {"delete": c.get("number"), "title": c.get("title"), "tenant": tenant["name"], "status": CASE_STATUS.get(c.get("status"), c.get("status")),
+               "notes": sum(1 for e in c.get("timeline") or [] if e.get("kind") in ("note", "annotation")),
+               "linkedItemsKept": [f"#{i['id']} {i.get('title')}" for i in items], "linkedEventsKept": [e.get("title") for e in events],
+               "warning": "Permanent: the ticket, its GCI history and its notes can't be recovered. Closing it (status closed) keeps the history."}
+    if args.dry_run:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return
+    api("DELETE", f"/data/cases/{c['id']}")
+    print(json.dumps({"deleted": c.get("number"), "title": c.get("title"), "tenant": tenant["name"]}, indent=2, ensure_ascii=False))
+
+
+# ------------------------------------------------------------------ documentation (wiki)
+
+SHARED = "shared"
+DOC_KINDS = {"markdown": "page", "folder": "folder", "excalidraw": "drawing", "file": "file"}
+
+
+def doc_link(node_id: str) -> str:
+    return f"{BASE}/#/wiki/{node_id}"
+
+
+def resolve_vault(me: dict, wanted) -> dict:
+    """A tenant's wiki, or the Shared one ("shared", "compartido")."""
+    if fold(wanted) in ("shared", "compartido", "compartida", "general"):
+        return {"tenantId": SHARED, "name": "Shared", "role": "member"}
+    return resolve_tenant(me, wanted)
+
+
+def wiki_nodes() -> list[dict]:
+    return api("GET", "/data/wiki")
+
+
+def doc_path(nodes_by_id: dict, n: dict) -> str:
+    parts, seen = [n.get("name", "")], set()
+    cur = n
+    while cur.get("parentId") and cur["parentId"] not in seen and cur["parentId"] in nodes_by_id:
+        seen.add(cur["parentId"])
+        cur = nodes_by_id[cur["parentId"]]
+        parts.insert(0, cur.get("name", ""))
+    return "/".join(parts)
+
+
+def find_doc(nodes: list[dict], wanted: str, vault: str | None = None, kinds=None) -> dict:
+    """A wiki node by id, by its path ("Folder/Page") or by a unique name."""
+    by_id = {n["id"]: n for n in nodes}
+    pool = [n for n in nodes if (vault is None or n.get("vault") == vault) and (kinds is None or n.get("kind") in kinds)]
+    if wanted in by_id and by_id[wanted] in pool:
+        return by_id[wanted]
+    w = fold(wanted).strip("/")
+    for test in (lambda n: fold(doc_path(by_id, n)) == w,
+                 lambda n: fold(n.get("name")) == w,
+                 lambda n: fold(doc_path(by_id, n)).endswith(w),
+                 lambda n: w in fold(n.get("name"))):
+        found = [n for n in pool if test(n)]
+        if len(found) == 1:
+            return found[0]
+        if len(found) > 1:
+            raise NxError(f"'{wanted}' matches several pages: " + "; ".join(f"{n['id']} {n.get('vault')}:{doc_path(by_id, n)}" for n in found[:8]) + ". Use the id or the full path")
+    raise NxError(f"No wiki page or folder '{wanted}'" + (f" in {vault}" if vault else ""))
+
+
+def _descendants(nodes: list[dict], node_id: str) -> list[dict]:
+    out, stack = [], [node_id]
+    while stack:
+        pid = stack.pop()
+        kids = [n for n in nodes if n.get("parentId") == pid]
+        out += kids
+        stack += [k["id"] for k in kids]
+    return out
+
+
+def _ensure_folder(nodes: list[dict], vault: str, path: str, me_id: str, dry: bool, created: list[dict]) -> str | None:
+    """The folder at "A/B/C" in a vault, created (like mkdir -p) when missing. None = top level."""
+    parent = None
+    for name in [p.strip() for p in (path or "").strip("/").split("/") if p.strip()]:
+        hit = next((n for n in nodes if n.get("vault") == vault and n.get("parentId") == parent and n.get("kind") == "folder" and fold(n.get("name")) == fold(name)), None)
+        if hit is None:
+            stamp = now_iso()
+            hit = {"id": new_id("w-"), "vault": vault, "parentId": parent, "kind": "folder", "name": name, "content": "", "createdAt": stamp, "updatedAt": stamp, "updatedBy": me_id}
+            if not dry:
+                api("POST", "/data/wiki", hit)
+            nodes.append(hit)
+            created.append(hit)
+        parent = hit["id"]
+    return parent
+
+
+def cmd_docs(args) -> None:
+    me = api("GET", "/me")
+    nodes = wiki_nodes()
+    by_id = {n["id"]: n for n in nodes}
+    if args.vault and fold(args.vault) != "all":
+        v = resolve_vault(me, args.vault)["tenantId"]
+        nodes = [n for n in nodes if n.get("vault") == v]
+    if args.search:
+        w = fold(args.search)
+        nodes = [n for n in nodes if w in fold(n.get("name")) or (args.content and w in fold(n.get("content")))]
+    names = {t["tenantId"]: t["name"] for t in me["tenants"]}
+    names[SHARED] = "Shared"
+    rows = sorted(nodes, key=lambda n: (names.get(n.get("vault"), n.get("vault")), fold(doc_path(by_id, n))))
+    if not rows:
+        print("No pages match.")
+        return
+    for n in rows:
+        print(f"{n['id']} [{DOC_KINDS.get(n.get('kind'), n.get('kind'))}] {names.get(n.get('vault'), n.get('vault'))}: {doc_path(by_id, n)}")
+
+
+def cmd_doc(args) -> None:
+    me = api("GET", "/me")
+    nodes = wiki_nodes()
+    by_id = {n["id"]: n for n in nodes}
+    vault = resolve_vault(me, args.vault)["tenantId"] if args.vault else None
+    n = find_doc(nodes, args.page, vault)
+    out = {"id": n["id"], "vault": "Shared" if n.get("vault") == SHARED else tenant_name(me, n.get("vault")), "path": doc_path(by_id, n),
+           "kind": DOC_KINDS.get(n.get("kind"), n.get("kind")), "updatedAt": n.get("updatedAt"), "url": doc_link(n["id"])}
+    if n.get("kind") == "folder":
+        out["inside"] = [f"{k['id']} [{DOC_KINDS.get(k.get('kind'))}] {k.get('name')}" for k in nodes if k.get("parentId") == n["id"]]
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+    if n.get("kind") != "markdown":
+        out["note"] = "Drawings and files are edited in the web app; only Markdown pages are shown here"
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    print("-----")
+    print(n.get("content", ""))
+
+
+def _content_of(spec: dict) -> str | None:
+    if "content" in spec:
+        return str(spec["content"])
+    if spec.get("contentFile"):
+        with open(os.path.expanduser(spec["contentFile"]), encoding="utf-8") as f:
+            return f.read()
+    return None
+
+
+def cmd_doc_create(args) -> None:
+    spec = read_json(args.plan)
+    me = api("GET", "/me")
+    if not spec.get("vault") and not spec.get("tenant"):
+        raise NxError('Say which wiki: "vault": "Acme" (a tenant) or "shared"')
+    v = resolve_vault(me, spec.get("vault") or spec.get("tenant"))
+    if v["tenantId"] != SHARED:
+        require_write(v)
+    name = str(spec.get("name") or "").strip()
+    if not name or "/" in name:
+        raise NxError('A page needs a "name" (no "/": put folders in "folder")')
+    kind = spec.get("kind", "markdown")
+    if kind not in ("markdown", "folder"):
+        raise NxError('kind is "markdown" (a page) or "folder"; drawings and files are made in the web app')
+    nodes = wiki_nodes()
+    created: list[dict] = []
+    parent = _ensure_folder(nodes, v["tenantId"], spec.get("folder", ""), me["id"], args.dry_run, created)
+    dup = next((n for n in nodes if n.get("vault") == v["tenantId"] and n.get("parentId") == parent and n.get("kind") == kind and fold(n.get("name")) == fold(name)), None)
+    if dup:
+        raise NxError(f"'{name}' already exists there ({dup['id']}): use doc-update")
+    content = _content_of(spec)
+    if content is None:
+        content = "" if kind == "folder" else f"# {name}\n"
+    stamp = now_iso()
+    doc = {"id": new_id("w-"), "vault": v["tenantId"], "parentId": parent, "kind": kind, "name": name,
+           "content": "" if kind == "folder" else content, "createdAt": stamp, "updatedAt": stamp, "updatedBy": me["id"]}
+    by_id = {n["id"]: n for n in nodes}
+    summary = {"vault": v["name"], "path": doc_path({**by_id, doc["id"]: doc}, doc), "kind": DOC_KINDS[kind],
+               "foldersCreated": [c["name"] for c in created], "characters": len(doc["content"])}
+    if args.dry_run:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return
+    api("POST", "/data/wiki", doc)
+    print(json.dumps({**summary, "id": doc["id"], "url": doc_link(doc["id"])}, indent=2, ensure_ascii=False))
+
+
+def cmd_doc_update(args) -> None:
+    spec = read_json(args.plan)
+    if not spec.get("doc"):
+        raise NxError('Say which page: "doc": "<id>" or "Folder/Page"')
+    me = api("GET", "/me")
+    nodes = wiki_nodes()
+    by_id = {n["id"]: n for n in nodes}
+    in_vault = resolve_vault(me, spec["vault"])["tenantId"] if spec.get("vault") else None
+    n = find_doc(nodes, str(spec["doc"]), in_vault)
+    doc = dict(n)
+    changed: list[str] = []
+    content = _content_of(spec)
+    if content is not None or spec.get("append"):
+        if n.get("kind") != "markdown":
+            raise NxError("Only Markdown pages can be edited here (drawings and files: web app)")
+        new = content if content is not None else n.get("content", "")
+        if spec.get("append"):
+            new = new.rstrip("\n") + "\n\n" + str(spec["append"]).strip("\n") + "\n"
+        if new != n.get("content", ""):
+            doc["content"] = new
+            changed.append("content")
+    if spec.get("name") and str(spec["name"]).strip() != n.get("name"):
+        name = str(spec["name"]).strip()
+        if "/" in name:
+            raise NxError('A name has no "/": use "folder" to move it')
+        # Like the web app: a page whose heading is its name keeps them in sync.
+        old_head = f"# {n.get('name')}"
+        body = doc.get("content") or ""
+        if content is None and n.get("kind") == "markdown" and body.startswith(old_head + "\n"):
+            doc["content"] = f"# {name}" + body[len(old_head):]
+            if "content" not in changed:
+                changed.append("content")
+        doc["name"] = name
+        changed.append("name")
+    created: list[dict] = []
+    moved_vault = None
+    if "folder" in spec or spec.get("toVault"):
+        to_vault = resolve_vault(me, spec["toVault"]) if spec.get("toVault") else None
+        if to_vault and to_vault["tenantId"] != SHARED:
+            require_write(to_vault)
+        vault_id = to_vault["tenantId"] if to_vault else n["vault"]
+        parent = _ensure_folder(nodes, vault_id, spec.get("folder", "") if "folder" in spec else (doc_path(by_id, by_id[n["parentId"]]) if n.get("parentId") and not to_vault else ""), me["id"], args.dry_run, created)
+        if parent == n["id"] or parent in {d["id"] for d in _descendants(nodes, n["id"])}:
+            raise NxError("A folder can't go inside itself")
+        if (vault_id, parent) != (n["vault"], n.get("parentId")):
+            doc.update({"vault": vault_id, "parentId": parent})
+            changed.append("moved")
+            if vault_id != n["vault"]:
+                moved_vault = vault_id
+    if not changed:
+        raise NxError('Nothing to change: give "content", "contentFile", "append", "name", "folder" or "toVault"')
+    clash = next((x for x in nodes if x["id"] != n["id"] and x.get("vault") == doc["vault"] and x.get("parentId") == doc.get("parentId") and x.get("kind") == doc.get("kind") and fold(x.get("name")) == fold(doc["name"])), None)
+    if clash:
+        raise NxError(f"There's already a '{doc['name']}' there ({clash['id']})")
+    doc["updatedAt"] = now_iso()
+    doc["updatedBy"] = me["id"]
+    summary = {"id": n["id"], "before": doc_path(by_id, n), "after": doc_path({**by_id, n["id"]: doc}, doc), "changes": changed, "foldersCreated": [c["name"] for c in created]}
+    if "content" in changed:
+        summary["characters"] = {"before": len(n.get("content") or ""), "after": len(doc["content"])}
+    if args.dry_run:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return
+    api("PUT", f"/data/wiki/{n['id']}", doc)
+    if moved_vault:  # what's inside a folder follows it to the other wiki
+        for d in _descendants(nodes, n["id"]):
+            api("PUT", f"/data/wiki/{d['id']}", {**d, "vault": moved_vault})
+    print(json.dumps({**summary, "url": doc_link(n["id"])}, indent=2, ensure_ascii=False))
+
+
+def cmd_doc_delete(args) -> None:
+    me = api("GET", "/me")
+    nodes = wiki_nodes()
+    by_id = {n["id"]: n for n in nodes}
+    vault = resolve_vault(me, args.vault)["tenantId"] if args.vault else None
+    n = find_doc(nodes, args.page, vault)
+    inside = _descendants(nodes, n["id"])
+    summary = {"delete": doc_path(by_id, n), "id": n["id"], "kind": DOC_KINDS.get(n.get("kind")), "alsoDeleted": [doc_path(by_id, d) for d in inside],
+               "warning": "Permanent: the wiki has no trash; this can't be undone."}
+    if args.dry_run:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return
+    for d in reversed(inside):  # children first: never leaves orphans
+        api("DELETE", f"/data/wiki/{d['id']}")
+    api("DELETE", f"/data/wiki/{n['id']}")
+    print(json.dumps({"deleted": summary["delete"], "alsoDeleted": len(inside)}, indent=2, ensure_ascii=False))
 
 
 # ------------------------------------------------------------------ main
@@ -892,6 +1368,7 @@ def main() -> int:
     lg.add_argument("--prompt", action="store_true", help="ask for it instead of reading the clipboard")
     lg.set_defaults(fn=cmd_login)
     sub.add_parser("logout").set_defaults(fn=cmd_logout)
+    sub.add_parser("update", help="git pull this skill").set_defaults(fn=cmd_update)
     sub.add_parser("me").set_defaults(fn=cmd_me)
     c = sub.add_parser("context")
     c.add_argument("tenant")
@@ -909,7 +1386,9 @@ def main() -> int:
     ev.add_argument("--to", help="YYYY-MM-DD: events that start on or before this day")
     ev.add_argument("--search", help="part of the title")
     ev.set_defaults(fn=cmd_events)
-    for name, fn, what in (("create", cmd_create, "work items plan"), ("event", cmd_event, "event"), ("event-update", cmd_event_update, "event change"), ("case-update", cmd_case_update, "ticket update")):
+    for name, fn, what in (("create", cmd_create, "work items plan"), ("event", cmd_event, "event"), ("event-update", cmd_event_update, "event change"),
+                           ("case-create", cmd_case_create, "new ticket"), ("case-update", cmd_case_update, "ticket update"),
+                           ("doc-create", cmd_doc_create, "new wiki page"), ("doc-update", cmd_doc_update, "wiki page change")):
         sp = sub.add_parser(name)
         sp.add_argument("plan", help=f"{what} as a JSON file, or - for stdin")
         sp.add_argument("--dry-run", action="store_true", help="resolve names and show what would change; change nothing")
@@ -919,6 +1398,29 @@ def main() -> int:
     cs.add_argument("--tenant")
     cs.add_argument("--notes", type=int, default=5, help="how many recent notes to show")
     cs.set_defaults(fn=cmd_case)
+    cl = sub.add_parser("cases")
+    cl.add_argument("tenant")
+    cl.add_argument("--open", action="store_true", help="not closed or on hold")
+    cl.add_argument("--mine", action="store_true")
+    cl.add_argument("--search", help="part of the number, title or customer")
+    cl.set_defaults(fn=cmd_cases)
+    cd = sub.add_parser("case-delete")
+    cd.add_argument("number")
+    cd.add_argument("--tenant")
+    cd.add_argument("--dry-run", action="store_true", help="show what would be deleted")
+    cd.set_defaults(fn=cmd_case_delete)
+    dl = sub.add_parser("docs")
+    dl.add_argument("vault", nargs="?", help='a tenant, "shared" or "all" (default)')
+    dl.add_argument("--search", help="part of the name")
+    dl.add_argument("--content", action="store_true", help="--search also looks inside the pages")
+    dl.set_defaults(fn=cmd_docs)
+    for name, fn in (("doc", cmd_doc), ("doc-delete", cmd_doc_delete)):
+        sp = sub.add_parser(name)
+        sp.add_argument("page", help="id, path (Folder/Page) or unique name")
+        sp.add_argument("--vault", help='a tenant or "shared"')
+        if name == "doc-delete":
+            sp.add_argument("--dry-run", action="store_true", help="show what would be deleted")
+        sp.set_defaults(fn=fn)
     args = p.parse_args()
     if not getattr(args, "fn", None):
         p.print_help()
